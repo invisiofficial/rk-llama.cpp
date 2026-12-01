@@ -12,10 +12,14 @@
 
 #include <omp.h>
 
+#include <array>
 #include <cassert>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 #include <tuple>
 #include <algorithm>
@@ -360,8 +364,86 @@ struct rknpu_matmul_context {
     }
 };
 
+// The submitter handles shard 0. Two fixed workers handle shards 1 and 2.
+class rknpu_shard_team {
+    std::mutex submit;
+    std::mutex mutex;
+    std::condition_variable work_ready;
+    std::condition_variable all_done;
+    std::array<std::thread, 2> workers;
+    const std::shared_ptr<rknpu_matmul_context> * shards = nullptr;
+    std::array<int, 3> results{};
+    size_t count = 0;
+    size_t pending = 0;
+    uint64_t generation = 0;
+    bool closing = false;
+
+    void serve(size_t index) {
+        uint64_t seen = 0;
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            work_ready.wait(lock, [&] { return closing || generation != seen; });
+            if (closing) return;
+            seen = generation;
+            if (index >= count) continue;
+            const auto context = shards[index]->ctx;
+            lock.unlock();
+            const int status = rknn_matmul_run(context);
+            lock.lock();
+            results[index] = status;
+            if (--pending == 0) all_done.notify_one();
+        }
+    }
+
+public:
+    rknpu_shard_team() {
+        try {
+            for (size_t index = 0; index < workers.size(); ++index) {
+                workers[index] = std::thread([this, index] { serve(index + 1); });
+            }
+        } catch (...) {
+            stop();
+            throw;
+        }
+    }
+
+    ~rknpu_shard_team() { stop(); }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            closing = true;
+        }
+        work_ready.notify_all();
+        for (auto & worker : workers) {
+            if (worker.joinable()) worker.join();
+        }
+    }
+
+    bool run(const std::vector<std::shared_ptr<rknpu_matmul_context>> & contexts) {
+        std::lock_guard<std::mutex> one_submitter(submit);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            shards = contexts.data();
+            count = contexts.size();
+            pending = count - 1;
+            ++generation;
+        }
+        work_ready.notify_all();
+        const int first = rknn_matmul_run(contexts[0]->ctx);
+        std::unique_lock<std::mutex> lock(mutex);
+        all_done.wait(lock, [&] { return pending == 0; });
+        shards = nullptr;
+        results[0] = first;
+        return std::all_of(results.begin(), results.begin() + count, [](int status) {
+            return status == RKNN_SUCC;
+        });
+    }
+};
+
 // Backend main context
 struct ggml_backend_rknpu_context {
+    std::unique_ptr<rknpu_shard_team> shard_team;
     std::string name;
     std::mutex mutex;
 
@@ -764,12 +846,28 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             // ========== 4. Running operation ==========
             // ==========================================
             {
-                #pragma omp parallel for num_threads(num_active_segments)
-                for (size_t idx = 0; idx < num_active_segments; idx++) {
-                    int ret = rknn_matmul_run(matmul_ctxs[idx]->ctx);
-                    if (ret != RKNN_SUCC) {
-                        // Handle error
+                if (num_active_segments <= 3) {
+                    bool completed = false;
+                    if (num_active_segments == 1) {
+                        completed = rknn_matmul_run(matmul_ctxs[0]->ctx) == RKNN_SUCC;
+                    } else {
+                        if (!backend_ctx->shard_team) {
+                            try {
+                                backend_ctx->shard_team = std::make_unique<rknpu_shard_team>();
+                            } catch (const std::system_error &) {
+                                return GGML_STATUS_FAILED;
+                            }
+                        }
+                        completed = backend_ctx->shard_team->run(matmul_ctxs);
                     }
+                    if (!completed) return GGML_STATUS_FAILED;
+                } else {
+                    int failures = 0;
+                    #pragma omp parallel for num_threads(num_active_segments) reduction(+:failures)
+                    for (size_t idx = 0; idx < num_active_segments; idx++) {
+                        failures += rknn_matmul_run(matmul_ctxs[idx]->ctx) != RKNN_SUCC;
+                    }
+                    if (failures) return GGML_STATUS_FAILED;
                 }
             }
 
